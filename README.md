@@ -63,8 +63,8 @@ public final class UdpSocket: @unchecked Sendable {
 - **`close()` does not wait.** With a loop still listening, the port is given back up to a tenth of a second later.
 - **One thread per listening loop.** Meant for a few sockets, not hundreds at once.
 - **`send` never waits.** With the system's send buffer full it throws `sendto` with EAGAIN.
-- **Tried on** the Mac (tests, and a real broadcast) and on a SHIELD with Android 9 (a real broadcast, from `adb shell`). **Not yet** compiled for Linux,
-  run inside an Android app, or run on an iPhone, iPad or Apple TV.
+- **Tried on** the Mac, Linux (Ubuntu 26.04, arm64) and a SHIELD with Android 9: the tests on the Mac and Linux, and a real broadcast answered on
+  all three (on Android from `adb shell`). **Not yet** run inside an Android app, or on an iPhone, iPad or Apple TV.
 
 ## Try it
 
