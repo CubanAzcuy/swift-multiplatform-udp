@@ -10,7 +10,7 @@ import Musl
 #endif
 
 /// One packet that arrived.
-public struct UdpPacket: Sendable, Equatable {
+public struct UdpPacket: Sendable, Hashable {
     public let bytes: [UInt8]
     /// The sender's address, like "192.168.1.20".
     public let host: String
@@ -69,15 +69,17 @@ public final class UdpSocket: @unchecked Sendable {
         guard !closed else { throw UdpError(call: "closed", code: 0) }
         // Android wants a pointer even for an empty packet, and an empty array may have none.
         let readable: [UInt8] = bytes.isEmpty ? [0] : bytes
+        // Never waits for room while it holds the lock: a full send buffer is an error to the caller.
         let sent = readable.withUnsafeBytes { buffer in
-            withSocketAddress(&address) { sendto(fd, buffer.baseAddress!, bytes.count, 0, $0, $1) }
+            withSocketAddress(&address) { sendto(fd, buffer.baseAddress!, bytes.count, Int32(MSG_DONTWAIT), $0, $1) }
         }
         if sent < 0 { throw UdpError(call: "sendto", code: errno) }
     }
 
-    /// Every packet that arrives, until `window` is over, the socket is closed or the loop is left.
+    /// Every packet that arrives, until `window` is over, the socket is closed, the task is cancelled or the stream is let go of.
+    /// Read it as it comes: of packets nobody has read yet, only the newest 1,024 are kept.
     public func packets(for window: Duration) -> AsyncStream<UdpPacket> {
-        packets(for: window, thenClose: false)
+        packets(for: window, forAsk: false)
     }
 
     /// Ends every `packets` loop and gives the socket back. Calling it again does nothing.
@@ -97,6 +99,7 @@ public final class UdpSocket: @unchecked Sendable {
 
     /// Sends `bytes` to `port` at each of `hosts` and gives every answer until `window` is over. Without `hosts`: 255.255.255.255 and
     /// `broadcastAddresses()`. Closes its socket by itself. A host that can't be reached is skipped; with nothing sent the stream is empty.
+    /// An answer that came before, with the same bytes from the same sender, is left out: one server hears the question once per address.
     public static func ask(_ bytes: [UInt8], port: UInt16, window: Duration, hosts: [String]? = nil) -> AsyncStream<UdpPacket> {
         guard let socket = try? UdpSocket(broadcast: true) else { return AsyncStream { $0.finish() } }
         var asked: Set<String> = []
@@ -108,12 +111,12 @@ public final class UdpSocket: @unchecked Sendable {
             socket.close()
             return AsyncStream { $0.finish() }
         }
-        return socket.packets(for: window, thenClose: true)
+        return socket.packets(for: window, forAsk: true)
     }
 
-    private func packets(for window: Duration, thenClose: Bool) -> AsyncStream<UdpPacket> {
+    private func packets(for window: Duration, forAsk: Bool) -> AsyncStream<UdpPacket> {
         let left = StopFlag()
-        let (received, continuation) = AsyncStream<UdpPacket>.makeStream()
+        let (received, continuation) = AsyncStream<UdpPacket>.makeStream(bufferingPolicy: .bufferingNewest(1024))
         lock.wait()
         defer { lock.signal() }
         guard !closed else {
@@ -125,8 +128,8 @@ public final class UdpSocket: @unchecked Sendable {
         let end = ContinuousClock.now + window
         // The thread keeps the socket alive for as long as somebody listens.
         DispatchQueue(label: "SwiftMultiplatformUdp").async {
-            self.receive(until: end, left: left, into: continuation)
-            self.stopListening(thenClose: thenClose)
+            self.receive(until: end, left: left, unique: forAsk, into: continuation)
+            self.stopListening(thenClose: forAsk)
             continuation.finish()
         }
         // The continuation keeps `received` alive, so leaving the loop is seen by the reader being released instead.
@@ -134,24 +137,38 @@ public final class UdpSocket: @unchecked Sendable {
         return AsyncStream(unfolding: { await reader.next() })
     }
 
-    private func receive(until end: ContinuousClock.Instant, left: StopFlag, into continuation: AsyncStream<UdpPacket>.Continuation) {
+    private func receive(until end: ContinuousClock.Instant, left: StopFlag, unique: Bool, into continuation: AsyncStream<UdpPacket>.Continuation) {
         var buffer = [UInt8](repeating: 0, count: 65_536)
+        var seen: Set<UdpPacket> = []
         while !left.isSet && !isClosed {
             let remaining = end - ContinuousClock.now
             if remaining <= .zero { return }
             let milliseconds = remaining < .milliseconds(100) ? Int32(remaining.components.attoseconds / 1_000_000_000_000_000) + 1 : 100
             var waiting = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            if poll(&waiting, 1, milliseconds) <= 0 { continue }
+            let ready = poll(&waiting, 1, milliseconds)
+            // A socket that is broken for good would otherwise answer at once, again and again, until the window ends.
+            if ready < 0 && errno != EINTR { return }
+            if ready <= 0 { continue }
+            if Int32(waiting.revents) & Int32(POLLNVAL) != 0 { return }
             var sender = socketAddress(port: 0)
+            var failure: Int32 = 0
+            var named: socklen_t = 0
             // Never blocks: another loop on this socket may have taken the packet already.
             let count = buffer.withUnsafeMutableBytes { bytes in
                 withSocketAddress(&sender) { address, length in
                     var length = length
-                    return recvfrom(fd, bytes.baseAddress!, bytes.count, Int32(MSG_DONTWAIT), address, &length)
+                    let count = recvfrom(fd, bytes.baseAddress!, bytes.count, Int32(MSG_DONTWAIT), address, &length)
+                    if count < 0 { failure = errno }
+                    named = length
+                    return count
                 }
             }
-            if count < 0 { continue }
-            continuation.yield(UdpPacket(bytes: Array(buffer[0..<Int(count)]), host: hostName(sender.sin_addr), port: UInt16(bigEndian: sender.sin_port)))
+            if count < 0 && (failure == EAGAIN || failure == EWOULDBLOCK || failure == EINTR) { continue }
+            // An error, or nothing from nobody: the system took the socket away.
+            if count < 0 || (count == 0 && named == 0) { return }
+            let packet = UdpPacket(bytes: Array(buffer[0..<Int(count)]), host: hostName(sender.sin_addr), port: UInt16(bigEndian: sender.sin_port))
+            if unique && !seen.insert(packet).inserted { continue }
+            continuation.yield(packet)
         }
     }
 

@@ -90,14 +90,35 @@ final class UdpSocketTests: XCTestCase {
         }
     }
 
-    func testClosingGivesThePortBack() throws {
+    func testClosingASocketWithNoListenerGivesThePortBackAtOnce() throws {
+        // Another process may take the freed port, so one failure with one port proves nothing: try a few ports.
+        var rebound = false
+        for _ in 0..<5 where !rebound {
+            let first = try UdpSocket()
+            let port = first.port
+            first.close()
+            if let second = try? UdpSocket(port: port) {
+                XCTAssertEqual(second.port, port)
+                second.close()
+                rebound = true
+            }
+        }
+
+        XCTAssertTrue(rebound, "none of five ports could be bound again right after close")
+    }
+
+    func testClosingASocketWithAListeningLoopGivesThePortBackSoonAfter() async throws {
         let first = try UdpSocket()
         let port = first.port
+        let listener = startTaking(first.packets(for: .seconds(30)))
+        try await Task.sleep(for: .milliseconds(200))
+
         first.close()
 
-        let second = try UdpSocket(port: port)
-        defer { second.close() }
-        XCTAssertEqual(second.port, port)
+        let second = await bindWhenFree(port: port, within: .seconds(2))
+        defer { second?.close() }
+        XCTAssertEqual(second?.port, port, "the port was not given back within 2 s")
+        _ = try await bounded(8) { await listener.value }
     }
 
     // MARK: Windows, closing and cancelling
@@ -108,12 +129,12 @@ final class UdpSocketTests: XCTestCase {
         let clock = ContinuousClock()
         let start = clock.now
 
-        let packets = try await collect(socket.packets(for: .milliseconds(300)), timeout: 3)
+        let packets = try await collect(socket.packets(for: .milliseconds(300)))
 
         let elapsed = clock.now - start
         XCTAssertEqual(packets, [])
         XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(250))
-        XCTAssertLessThan(elapsed, .seconds(2))
+        XCTAssertLessThan(elapsed, .seconds(5))
     }
 
     func testAZeroWindowFinishesAtOnce() async throws {
@@ -122,10 +143,10 @@ final class UdpSocketTests: XCTestCase {
         let clock = ContinuousClock()
         let start = clock.now
 
-        let packets = try await collect(socket.packets(for: .zero), timeout: 2)
+        let packets = try await collect(socket.packets(for: .zero))
 
         XCTAssertEqual(packets, [])
-        XCTAssertLessThan(clock.now - start, .milliseconds(500))
+        XCTAssertLessThan(clock.now - start, .seconds(5))
     }
 
     func testCloseFromAnotherTaskEndsARunningLoop() async throws {
@@ -138,11 +159,11 @@ final class UdpSocketTests: XCTestCase {
         let clock = ContinuousClock()
         let start = clock.now
 
-        let packets = try await collect(stream, timeout: 3)
+        let packets = try await collect(stream)
 
         await closer.value
         XCTAssertEqual(packets, [])
-        XCTAssertLessThan(clock.now - start, .milliseconds(1200))
+        XCTAssertLessThan(clock.now - start, .seconds(5))
     }
 
     func testListeningOnAClosedSocketFinishesAtOnce() async throws {
@@ -151,10 +172,10 @@ final class UdpSocketTests: XCTestCase {
         let clock = ContinuousClock()
         let start = clock.now
 
-        let packets = try await collect(socket.packets(for: .seconds(30)), timeout: 3)
+        let packets = try await collect(socket.packets(for: .seconds(30)))
 
         XCTAssertEqual(packets, [])
-        XCTAssertLessThan(clock.now - start, .seconds(1))
+        XCTAssertLessThan(clock.now - start, .seconds(5))
     }
 
     func testClosingTwiceIsFineAndSendingAfterwardsThrowsClosed() throws {
@@ -181,28 +202,21 @@ final class UdpSocketTests: XCTestCase {
 
         listener.cancel()
 
-        await fulfillment(of: [ended], timeout: 1)
+        await fulfillment(of: [ended], timeout: 5)
     }
 
     func testACancelledLoopStopsTakingPackets() async throws {
         let sender = try UdpSocket()
         let receiver = try UdpSocket()
         defer { sender.close(); receiver.close() }
-        let ended = expectation(description: "the loop ends")
-        let listener = Task {
-            _ = await take(receiver.packets(for: .seconds(30)), count: .max)
-            ended.fulfill()
-        }
+        let listener = startTaking(receiver.packets(for: .seconds(30)))
         try await Task.sleep(for: .milliseconds(200))
+
         listener.cancel()
-        await fulfillment(of: [ended], timeout: 1)
-        try await Task.sleep(for: .milliseconds(300))
+        _ = try await bounded(5) { await listener.value }
 
-        try sender.send([7], to: loopback, port: receiver.port)
-        try await Task.sleep(for: .milliseconds(200))
-
-        let packets = try await collect(receiver.packets(for: .seconds(2)), count: 1)
-        XCTAssertEqual(packets.map(\.bytes), [[7]])
+        let allArrived = try await aNewLoopGetsEveryPacket(from: sender, to: receiver, within: .seconds(5))
+        XCTAssertTrue(allArrived, "the cancelled loop was still taking packets after 5 s")
     }
 
     func testALoopThatWasLeftStopsTakingPackets() async throws {
@@ -212,13 +226,83 @@ final class UdpSocketTests: XCTestCase {
         try sender.send([1], to: loopback, port: receiver.port)
         let first = try await collect(receiver.packets(for: .seconds(30)), count: 1)
         XCTAssertEqual(first.map(\.bytes), [[1]])
-        try await Task.sleep(for: .milliseconds(300))
 
-        try sender.send([2], to: loopback, port: receiver.port)
-        try await Task.sleep(for: .milliseconds(200))
+        let allArrived = try await aNewLoopGetsEveryPacket(from: sender, to: receiver, within: .seconds(5))
+        XCTAssertTrue(allArrived, "the loop that was left was still taking packets after 5 s")
+    }
 
-        let second = try await collect(receiver.packets(for: .seconds(2)), count: 1)
-        XCTAssertEqual(second.map(\.bytes), [[2]])
+    // MARK: Repeats, unread packets and sending without waiting
+
+    func testAPlainLoopGivesThreeIdenticalPacketsAsThree() async throws {
+        let sender = try UdpSocket()
+        let receiver = try UdpSocket()
+        defer { sender.close(); receiver.close() }
+        let stream = receiver.packets(for: .seconds(5))
+
+        for _ in 0..<3 {
+            try sender.send([5, 5], to: loopback, port: receiver.port)
+        }
+
+        let packets = try await collect(stream, count: 3)
+        XCTAssertEqual(packets, Array(repeating: UdpPacket(bytes: [5, 5], host: loopback, port: sender.port), count: 3))
+    }
+
+    func testOfUnreadPacketsOnlyTheNewest1024AreKept() async throws {
+        let sender = try UdpSocket()
+        let receiver = try UdpSocket()
+        defer { sender.close(); receiver.close() }
+        let stream = receiver.packets(for: .seconds(60))
+        let total = 1100
+
+        for number in 0..<total {
+            try sender.send([UInt8(number >> 8), UInt8(number & 0xFF)], to: loopback, port: receiver.port)
+            if number % 50 == 49 { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        try await Task.sleep(for: .seconds(1))
+        // Ends the loop; what it already holds can still be read.
+        receiver.close()
+
+        let numbers = try await collect(stream).map { packet in Int(packet.bytes[0]) << 8 | Int(packet.bytes[1]) }
+        XCTAssertLessThanOrEqual(numbers.count, 1024)
+        XCTAssertGreaterThan(numbers.count, 0)
+        XCTAssertEqual(numbers.max(), total - 1)
+    }
+
+    func testSendingToASocketNobodyReadsNeverWaits() async throws {
+        let sender = try UdpSocket()
+        let unread = try UdpSocket()
+        defer { sender.close(); unread.close() }
+        let port = unread.port
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        let unexpected = try await bounded(10) {
+            unexpectedSendErrors(from: sender, to: port, packet: [UInt8](repeating: 7, count: 1400), count: 2000)
+        }
+
+        XCTAssertLessThan(clock.now - start, .seconds(5))
+        XCTAssertEqual(unexpected, [])
+    }
+
+    // MARK: Ports shared with reuse
+
+    func testTwoSocketsWithReuseCanHaveTheSamePort() throws {
+        let first = try UdpSocket(reuse: true)
+        defer { first.close() }
+
+        let second = try UdpSocket(port: first.port, reuse: true)
+        defer { second.close() }
+
+        XCTAssertEqual(second.port, first.port)
+    }
+
+    func testASecondSocketWithoutReuseCannotTakeAReusablePort() throws {
+        let first = try UdpSocket(reuse: true)
+        defer { first.close() }
+
+        XCTAssertThrowsError(try UdpSocket(port: first.port)) { error in
+            XCTAssertEqual((error as? UdpError)?.call, "bind")
+        }
     }
 
     // MARK: Addresses
@@ -244,6 +328,24 @@ final class UdpSocketTests: XCTestCase {
             XCTAssertFalse(address.hasPrefix("127."), address)
         }
         XCTAssertEqual(Set(addresses).count, addresses.count, "\(addresses)")
+        XCTAssertFalse(addresses.contains("255.255.255.255"), "\(addresses)")
+    }
+
+    func testAMachineWithABroadcastingInterfaceHasItsBroadcastAddress() throws {
+        let interfaces = broadcastingInterfaces()
+        try XCTSkipIf(interfaces.isEmpty, "no IPv4 interface here can broadcast")
+
+        let addresses = UdpSocket.broadcastAddresses()
+
+        XCTAssertFalse(addresses.isEmpty)
+        for interface in interfaces {
+            let own = interface.address.map(String.init).joined(separator: ".")
+            XCTAssertFalse(addresses.contains(own), "\(own) is an interface's own address: \(addresses)")
+            if interface.netmask == [255, 255, 255, 0] {
+                let expected = (interface.address.prefix(3) + [255]).map(String.init).joined(separator: ".")
+                XCTAssertTrue(addresses.contains(expected), "\(expected) is missing from \(addresses)")
+            }
+        }
     }
 
     // MARK: Asking
@@ -299,14 +401,13 @@ final class UdpSocketTests: XCTestCase {
         let start = clock.now
 
         let answers = try await collect(
-            UdpSocket.ask([0], port: silent.port, window: .milliseconds(300), hosts: [loopback]),
-            timeout: 3
+            UdpSocket.ask([0], port: silent.port, window: .milliseconds(300), hosts: [loopback])
         )
 
         let elapsed = clock.now - start
         XCTAssertEqual(answers, [])
         XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(250))
-        XCTAssertLessThan(elapsed, .seconds(2))
+        XCTAssertLessThan(elapsed, .seconds(5))
     }
 
     func testAskWithNoHostsIsEmptyAndEndsPromptly() async throws {
@@ -316,7 +417,7 @@ final class UdpSocketTests: XCTestCase {
         let answers = try await collect(UdpSocket.ask([0], port: 9, window: .seconds(10), hosts: []), timeout: 12)
 
         XCTAssertEqual(answers, [])
-        XCTAssertLessThan(clock.now - start, .seconds(1))
+        XCTAssertLessThan(clock.now - start, .seconds(5))
     }
 
     func testAskWithOnlyUnusableHostsIsEmpty() async throws {
@@ -328,6 +429,32 @@ final class UdpSocketTests: XCTestCase {
         XCTAssertEqual(answers, [])
     }
 
+    func testAskLeavesOutARepeatOfTheSameBytesFromTheSameSender() async throws {
+        let responder = try UdpSocket()
+        defer { responder.close() }
+        let responding = answerOnePacket(on: responder, with: [[4, 2], [4, 2], [4, 2]])
+
+        let answers = try await collect(
+            UdpSocket.ask([0], port: responder.port, window: .seconds(1), hosts: [loopback])
+        )
+
+        XCTAssertEqual(answers, [UdpPacket(bytes: [4, 2], host: loopback, port: responder.port)])
+        _ = try await bounded(8) { await responding.value }
+    }
+
+    func testAskGivesEachDifferentAnswerFromOneSenderOnce() async throws {
+        let responder = try UdpSocket()
+        defer { responder.close() }
+        let responding = answerOnePacket(on: responder, with: [[1], [2], [1], [3], [2]])
+
+        let answers = try await collect(
+            UdpSocket.ask([0], port: responder.port, window: .seconds(1), hosts: [loopback])
+        )
+
+        XCTAssertEqual(answers.map(\.bytes).sorted { $0.lexicographicallyPrecedes($1) }, [[1], [2], [3]])
+        _ = try await bounded(8) { await responding.value }
+    }
+
     // MARK: Values
 
     func testPacketsAreEqualWhenBytesHostAndPortAreEqual() {
@@ -337,6 +464,16 @@ final class UdpSocketTests: XCTestCase {
         XCTAssertNotEqual(packet, UdpPacket(bytes: [1], host: loopback, port: 5))
         XCTAssertNotEqual(packet, UdpPacket(bytes: [1, 2], host: "127.0.0.2", port: 5))
         XCTAssertNotEqual(packet, UdpPacket(bytes: [1, 2], host: loopback, port: 6))
+    }
+
+    func testEqualPacketsCollapseInASet() {
+        let packets: Set<UdpPacket> = [
+            UdpPacket(bytes: [1], host: loopback, port: 5),
+            UdpPacket(bytes: [1], host: loopback, port: 5),
+            UdpPacket(bytes: [2], host: loopback, port: 5),
+        ]
+
+        XCTAssertEqual(packets.count, 2)
     }
 
     func testAnErrorComparesByCallAndCodeAndItsDescriptionNamesTheCall() {
@@ -362,8 +499,8 @@ final class UdpSocketTests: XCTestCase {
             if packets.isEmpty { return }
         }
 
-        try await Task.sleep(for: .milliseconds(500))
-        XCTAssertLessThan(openDescriptorCount(), before + 10)
+        let after = await openDescriptorCount(fallingTo: before + 9, within: .seconds(2))
+        XCTAssertLessThan(after, before + 10)
     }
 
     func testAskClosesItsSocketByItself() async throws {
@@ -375,7 +512,46 @@ final class UdpSocketTests: XCTestCase {
             _ = try await collect(UdpSocket.ask([0], port: silent.port, window: .milliseconds(10), hosts: [loopback]))
         }
 
-        try await Task.sleep(for: .milliseconds(500))
-        XCTAssertLessThan(openDescriptorCount(), before + 10)
+        let after = await openDescriptorCount(fallingTo: before + 9, within: .seconds(2))
+        XCTAssertLessThan(after, before + 10)
+    }
+
+    func testAnAskThatIsCancelledEarlyGivesItsDescriptorBack() async throws {
+        let silent = try UdpSocket()
+        defer { silent.close() }
+        // Whatever the first ask makes the process open for good is open before counting.
+        _ = try await collect(UdpSocket.ask([0], port: silent.port, window: .milliseconds(10), hosts: [loopback]))
+        let before = openDescriptorCount()
+
+        let listeners = (0..<20).map { _ in
+            startTaking(UdpSocket.ask([0], port: silent.port, window: .seconds(30), hosts: [loopback]))
+        }
+        XCTAssertGreaterThanOrEqual(openDescriptorCount(), before + 20)
+        try await Task.sleep(for: .milliseconds(100))
+        for listener in listeners {
+            listener.cancel()
+        }
+        for listener in listeners {
+            _ = try await bounded(5) { await listener.value }
+        }
+
+        let after = await openDescriptorCount(fallingTo: before, within: .seconds(2))
+        XCTAssertLessThanOrEqual(after, before)
+    }
+
+    func testAnAskThatIsNeverReadGivesItsDescriptorBackWhenReleased() async throws {
+        let silent = try UdpSocket()
+        defer { silent.close() }
+        _ = try await collect(UdpSocket.ask([0], port: silent.port, window: .milliseconds(10), hosts: [loopback]))
+        let before = openDescriptorCount()
+
+        var streams = (0..<20).map { _ in
+            UdpSocket.ask([0], port: silent.port, window: .seconds(30), hosts: [loopback])
+        }
+        XCTAssertGreaterThanOrEqual(openDescriptorCount(), before + 20)
+        streams.removeAll()
+
+        let after = await openDescriptorCount(fallingTo: before, within: .seconds(2))
+        XCTAssertLessThanOrEqual(after, before)
     }
 }

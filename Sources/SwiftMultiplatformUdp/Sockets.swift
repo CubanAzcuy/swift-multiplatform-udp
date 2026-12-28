@@ -122,6 +122,8 @@ func interfaceBroadcastAddresses() -> [String] {
         guard let address, let netmask, Int32(address.pointee.sa_family) == AF_INET else { continue }
         let flags = UInt32(truncatingIfNeeded: entry.ifa_flags)
         guard flags & interfaceUp != 0, flags & interfaceBroadcasts != 0, flags & interfaceLoopback == 0 else { continue }
+        // A network of one or two addresses (/32, /31) has nobody to broadcast to.
+        guard UInt32(bigEndian: addressBits(netmask)) < 0xFFFF_FFFE else { continue }
         let broadcast = hostName(in_addr(s_addr: addressBits(address) | ~addressBits(netmask)))
         if !found.contains(broadcast) { found.append(broadcast) }
     }

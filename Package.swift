@@ -8,6 +8,8 @@ let package = Package(
     targets: [
         // The POSIX socket calls on every platform: no Foundation, no other library.
         .target(name: "SwiftMultiplatformUdp"),
+        // A command to try it from a terminal or adb shell.
+        .executableTarget(name: "udp-ask", dependencies: ["SwiftMultiplatformUdp"]),
         .testTarget(name: "SwiftMultiplatformUdpTests", dependencies: ["SwiftMultiplatformUdp"]),
     ],
     swiftLanguageModes: [.v5]
