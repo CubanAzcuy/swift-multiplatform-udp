@@ -64,7 +64,8 @@ public final class UdpSocket: @unchecked Sendable {
 - **One thread per listening loop.** Meant for a few sockets, not hundreds at once.
 - **`send` never waits.** With the system's send buffer full it throws `sendto` with EAGAIN.
 - **Tried on** the Mac, Linux (Ubuntu 26.04, arm64) and a SHIELD with Android 9: the tests on the Mac and Linux, and a real broadcast answered on
-  all three (on Android from `adb shell`). **Not yet** run inside an Android app, or on an iPhone, iPad or Apple TV.
+  all three (on Android from `adb shell`). The tests also pass in the iPhone and Apple TV simulators, which check no permission. **Not yet** run
+  inside an Android app, or on a real iPhone, iPad or Apple TV.
 
 ## Try it
 
