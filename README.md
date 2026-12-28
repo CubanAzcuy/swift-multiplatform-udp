@@ -75,7 +75,11 @@ swift run udp-ask selftest                          two sockets on this device t
 swift run udp-ask addresses                         this device's broadcast addresses
 swift run udp-ask answer 7359                       a stand-in server for 10 seconds
 swift run udp-ask "who is JellyfinServer?" 7359     asks the local network
+swift run udp-ask "who is JellyfinServer?" 7359 192.168.0.99    asks that address only
 ```
+
+**Nothing found?** Ask the server's address directly, as in the last line. If that finds nothing either, the server is not listening: a server in a
+container answers only when its UDP port is published too (for Jellyfin `7359/udp`, or host networking), not just its web port.
 
 ## Permissions
 
