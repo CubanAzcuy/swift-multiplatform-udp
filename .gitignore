@@ -1,0 +1,8 @@
+__pycache__/
+.build/
+.DS_Store
+*.pyc
+*.xcuserstate
+DerivedData/
+Package.resolved
+xcuserdata/
