@@ -1,3 +1,4 @@
+#if !os(WASI)
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -129,3 +130,4 @@ func interfaceBroadcastAddresses() -> [String] {
     }
     return found
 }
+#endif
