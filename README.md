@@ -24,36 +24,49 @@ for await answer in UdpSocket.ask(Array("who is JellyfinServer?".utf8), port: 73
 ```swift
 public struct UdpPacket: Sendable, Hashable {
     public let bytes: [UInt8]
-    public let host: String        // the sender, like "192.168.1.20"
+    public let host: String  // the sender, like "192.168.1.20"
     public let port: UInt16
     public init(bytes: [UInt8], host: String, port: UInt16)
 }
 
 public struct UdpError: Error, Equatable, Sendable, CustomStringConvertible {
-    public let call: String        // "socket", "bind", "sendto", "address", "closed" ...
-    public let code: Int32         // errno, or 0 when there is none
+    public let call: String  // "socket", "bind", "sendto", "address", "closed" ...
+    public let code: Int32   // errno, or 0 when there is none
 }
 
 public final class UdpSocket: @unchecked Sendable {
-    /// An IPv4 socket bound to `port` on every interface. Port 0 lets the system choose one. `broadcast` lets it send to broadcast
-    /// addresses. `reuse` lets several sockets have the same port; which of them gets a packet sent to one address differs by system.
+    /// An IPv4 socket bound to `port` on every interface. Port 0 lets the system choose
+    /// one. `broadcast` lets it send to broadcast addresses. `reuse` lets several
+    /// sockets have the same port; which of them gets a packet sent to one address
+    /// differs by system.
     public init(port: UInt16 = 0, broadcast: Bool = false, reuse: Bool = false) throws
     /// The port it is bound to.
     public var port: UInt16 { get }
-    /// `host` is an IPv4 address in numbers, like "192.168.1.255". Names are not looked up.
+    /// `host` is an IPv4 address in numbers, like "192.168.1.255". Names are not looked
+    /// up.
     public func send(_ bytes: [UInt8], to host: String, port: UInt16) throws
-    /// Every packet that arrives, until `window` is over, the socket is closed, the task is cancelled or the stream is let go of.
-    /// Read it as it comes: of packets nobody has read yet, only the newest 1,024 are kept.
+    /// Every packet that arrives, until `window` is over, the socket is closed, the
+    /// task is cancelled or the stream is let go of. Read it as it comes: of packets
+    /// nobody has read yet, only the newest 1,024 are kept.
     public func packets(for window: Duration) -> AsyncStream<UdpPacket>
-    /// Ends every `packets` loop and gives the socket back. Calling it again does nothing.
+    /// Ends every `packets` loop and gives the socket back. Calling it again does
+    /// nothing.
     public func close()
 
-    /// The broadcast address of every network this device is on that can broadcast (not loopback), without repeats.
+    /// The broadcast address of every network this device is on that can broadcast (not
+    /// loopback), without repeats.
     public static func broadcastAddresses() -> [String]
-    /// Sends `bytes` to `port` at each of `hosts` and gives every answer until `window` is over. Without `hosts`: 255.255.255.255 and
-    /// `broadcastAddresses()`. Closes its socket by itself. A host that can't be reached is skipped; with nothing sent the stream is empty.
-    /// An answer that came before, with the same bytes from the same sender, is left out: one server hears the question once per address.
-    public static func ask(_ bytes: [UInt8], port: UInt16, window: Duration, hosts: [String]? = nil) -> AsyncStream<UdpPacket>
+    /// Sends `bytes` to `port` at each of `hosts` and gives every answer until `window`
+    /// is over. Without `hosts`: 255.255.255.255 and `broadcastAddresses()`. Closes its
+    /// socket by itself. A host that can't be reached is skipped; with nothing sent the
+    /// stream is empty. An answer that came before, with the same bytes from the same
+    /// sender, is left out: one server hears the question once per address.
+    public static func ask(
+        _ bytes: [UInt8],
+        port: UInt16,
+        window: Duration,
+        hosts: [String]? = nil
+    ) -> AsyncStream<UdpPacket>
 }
 ```
 
